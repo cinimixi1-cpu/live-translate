@@ -3,6 +3,8 @@ package com.michel.livetranslate
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -41,6 +43,7 @@ class MainActivity : Activity() {
     private lateinit var dlBtn: Button
     private lateinit var startBtn: Button
     private lateinit var sizeLabel: TextView
+    private lateinit var diagText: TextView
     private var downloading = false
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
@@ -154,7 +157,25 @@ class MainActivity : Activity() {
                 "وزرّ ✕ بيوقّف. فيك تسحب الفقاعة من ⠿."
             textSize = 14f
             setTextColor(0xFF475569.toInt())
-            setPadding(0, dp(14), 0, 0)
+            setPadding(0, dp(14), 0, dp(14))
+        })
+
+        // ---- Diagnostics ----
+        val card3 = card(root, "🛠️ السجلّ (إذا ما زبط شي)")
+        diagText = TextView(this).apply {
+            textSize = 12f
+            setTextColor(0xFF334155.toInt())
+            setTextIsSelectable(true)
+            textDirection = View.TEXT_DIRECTION_LTR
+        }
+        card3.addView(diagText)
+        card3.addView(Button(this).apply {
+            text = "📋 انسخ السجلّ"
+            setOnClickListener {
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText("log", Prefs.diagText(this@MainActivity)))
+                toast("انسخ ✅ — لزقو لـClaude")
+            }
         })
     }
 
@@ -218,6 +239,8 @@ class MainActivity : Activity() {
             setColor(if (run) 0xFFDC2626.toInt() else 0xFF2563EB.toInt())
         }
         startBtn.gravity = Gravity.CENTER
+        val d = Prefs.diagText(this)
+        diagText.text = if (d.isBlank()) "فاضي" else d
     }
 
     // ---------------- Download ----------------
@@ -292,11 +315,16 @@ class MainActivity : Activity() {
 
     private fun startFlow() {
         val lang = Prefs.lang(this)
+        Prefs.clearDiag(this)
+        Prefs.diag(this, "٠: كبست ابدأ (لغة ${lang.uppercase()}, Android ${Build.VERSION.SDK_INT}, ${Build.MODEL})")
         if (!ModelManager.ready(this, lang)) {
+            Prefs.diag(this, "❌ اللغة مش منزّلة")
             toast("نزّل اللغات أوّل (الخطوة ١)")
+            refresh()
             return
         }
         if (!Settings.canDrawOverlays(this)) {
+            Prefs.diag(this, "⚠️ ما في إذن «الظهور فوق التطبيقات»")
             toast("فعّل «الظهور فوق التطبيقات» لـ«ترجمة فورية» وارجع")
             startActivity(
                 Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))
@@ -313,9 +341,11 @@ class MainActivity : Activity() {
             need.add(Manifest.permission.POST_NOTIFICATIONS)
         }
         if (need.isNotEmpty()) {
+            Prefs.diag(this, "⚠️ عم يطلب إذن: ${need.joinToString { it.substringAfterLast('.') }}")
             requestPermissions(need.toTypedArray(), REQ_PERM)
             return
         }
+        Prefs.diag(this, "٠ب: عم يطلب إذن المشاركة")
         val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         val intent = if (Build.VERSION.SDK_INT >= 34) {
             mpm.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay())
@@ -342,14 +372,32 @@ class MainActivity : Activity() {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode != REQ_PROJECTION) return
         if (resultCode == RESULT_OK && data != null) {
+            Prefs.diag(this, "٠ج: وافقت عالمشاركة")
             val i = Intent(this, TranslateService::class.java)
                 .setAction(TranslateService.ACTION_START)
                 .putExtra(TranslateService.EXTRA_CODE, resultCode)
                 .putExtra(TranslateService.EXTRA_DATA, data)
-            startForegroundService(i)
-            moveTaskToBack(true)
+            try {
+                startForegroundService(i)
+            } catch (e: Throwable) {
+                Prefs.diag(this, "❌ ما قدر يشغّل الخدمة: ${e.javaClass.simpleName}: ${e.message}")
+                refresh()
+                return
+            }
+            // Stay in front until the service is really up (needed for audio permission)
+            startBtn.postDelayed({
+                refresh()
+                if (TranslateService.running) {
+                    toast("✅ اشتغل — روح عالفيديو")
+                    moveTaskToBack(true)
+                } else {
+                    toast("❌ ما اشتغل — شوف السجلّ تحت")
+                }
+            }, 2000)
         } else {
+            Prefs.diag(this, "❌ ما وافقت عالمشاركة (result=$resultCode)")
             toast("لازم تكبس «ابدأ» ليقدر يسمع الصوت")
+            refresh()
         }
     }
 

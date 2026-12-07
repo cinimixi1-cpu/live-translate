@@ -91,38 +91,53 @@ class TranslateService : Service(), Overlay.Callback {
             intent?.getParcelableExtra(EXTRA_DATA)
         }
         if (data == null) {
-            stopSelf()
+            fail("١: ما وصل إذن المشاركة للخدمة")
             return START_NOT_STICKY
         }
+        Prefs.diag(this, "١: الخدمة بلّشت")
 
-        try {
-            val notif = buildNotification()
-            if (Build.VERSION.SDK_INT >= 30) {
+        val notif = buildNotification()
+        var fgOk = false
+        var fgErr = ""
+        if (Build.VERSION.SDK_INT >= 30) {
+            try {
                 startForeground(
                     NOTIF_ID, notif,
                     ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION or
                         ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
                 )
-            } else {
-                startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+                fgOk = true
+            } catch (e: Throwable) {
+                fgErr = "${e.javaClass.simpleName}: ${e.message}"
             }
-        } catch (e: Exception) {
-            Toast.makeText(this, "ما قدر يبلّش: ${e.message}", Toast.LENGTH_LONG).show()
-            stopSelf()
+        }
+        if (!fgOk) {
+            try {
+                startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+                fgOk = true
+            } catch (e: Throwable) {
+                fgErr += " | ${e.javaClass.simpleName}: ${e.message}"
+            }
+        }
+        if (!fgOk) {
+            fail("٢: startForeground فشل — $fgErr")
             return START_NOT_STICKY
         }
+        Prefs.diag(this, "٢: الخدمة صارت foreground" + if (fgErr.isNotEmpty()) " (بلا mic: $fgErr)" else "")
 
         val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+        var projErr = ""
         val proj = try {
             mpm.getMediaProjection(code, data)
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
+            projErr = "${e.javaClass.simpleName}: ${e.message}"
             null
         }
         if (proj == null) {
-            Toast.makeText(this, "ما في إذن لالتقاط الصوت", Toast.LENGTH_LONG).show()
-            stopSelf()
+            fail("٣: getMediaProjection فشل $projErr")
             return START_NOT_STICKY
         }
+        Prefs.diag(this, "٣: إذن الصوت تمام")
         projection = proj
         proj.registerCallback(object : MediaProjection.Callback() {
             override fun onStop() {
@@ -136,17 +151,23 @@ class TranslateService : Service(), Overlay.Callback {
         overlay = ov
         try {
             ov.show(lang, Prefs.size(this), Prefs.pos(this))
-        } catch (e: Exception) {
-            Toast.makeText(this, "فعّل «الظهور فوق التطبيقات»", Toast.LENGTH_LONG).show()
-            stopSelf()
+        } catch (e: Throwable) {
+            fail("٤: الفقاعة ما طلعت — ${e.javaClass.simpleName}: ${e.message}")
             return START_NOT_STICKY
         }
+        Prefs.diag(this, "٤: الفقاعة طلعت")
         ov.setStatus("⏳ عم حضّر الترجمة…")
         setupTranslator(lang)
 
         stopFlag = false
         audioThread = Thread({ audioLoop() }, "audio-loop").also { it.start() }
         return START_NOT_STICKY
+    }
+
+    private fun fail(msg: String) {
+        Prefs.diag(this, "❌ $msg")
+        Toast.makeText(this, "❌ $msg", Toast.LENGTH_LONG).show()
+        stopSelf()
     }
 
     private fun buildNotification(): Notification {
@@ -221,8 +242,13 @@ class TranslateService : Service(), Overlay.Callback {
                 return
             }
             record.startRecording()
+            Prefs.diag(this, "٥: عم يلتقط الصوت")
 
             val buf = ShortArray(2048) // ~128 ms
+            var silentSince = SystemClock.elapsedRealtime()
+            var warnedSilent = false
+            var heardSomething = false
+            var gotText = false
             var curLang = ""
             var lastPartial = ""
             var lastPartialAt = 0L
@@ -242,6 +268,7 @@ class TranslateService : Service(), Overlay.Callback {
                     model = m
                     rec = Recognizer(m, SAMPLE_RATE.toFloat())
                     curLang = want
+                    Prefs.diag(this, "٥ب: موديل ${want.uppercase()} محمّل")
                     lastPartial = ""
                     postStatus("✅ جاهز (${want.uppercase()}) — شغّل الفيديو")
                     main.postDelayed({ if (curLine.startsWith("✅")) clearRunnable.run() }, 3000)
@@ -252,12 +279,39 @@ class TranslateService : Service(), Overlay.Callback {
                     continue
                 }
                 val n = record.read(buf, 0, buf.size)
-                if (n <= 0) continue
+                if (n <= 0) {
+                    if (n < 0) {
+                        postStatus("❌ قراءة الصوت فشلت ($n)")
+                        SystemClock.sleep(500)
+                    }
+                    continue
+                }
+
+                var peak = 0
+                for (i in 0 until n) {
+                    val v = kotlin.math.abs(buf[i].toInt())
+                    if (v > peak) peak = v
+                }
+                val now0 = SystemClock.elapsedRealtime()
+                if (peak > 200) {
+                    silentSince = now0
+                    if (!heardSomething) {
+                        heardSomething = true
+                        Prefs.diag(this, "٦: وصل صوت من الفيديو ✅")
+                        if (warnedSilent) postStatus("🔊 وصل الصوت")
+                    }
+                } else if (!warnedSilent && !heardSomething && now0 - silentSince > 8000) {
+                    warnedSilent = true
+                    postStatus("🔇 ما عم يوصل صوت — شغّل فيديو بصوت عالي شوي")
+                }
 
                 if (r.acceptWaveForm(buf, n)) {
                     val text = field(r.result, "text")
                     lastPartial = ""
-                    if (text.isNotBlank()) translate(text, true)
+                    if (text.isNotBlank()) {
+                        if (!gotText) { gotText = true; Prefs.diag(this, "٧: انسمعت أوّل جملة: $text") }
+                        translate(text, true)
+                    }
                 } else {
                     val p = field(r.partialResult, "partial")
                     if (p.isNotBlank() && p != lastPartial) {
@@ -278,8 +332,8 @@ class TranslateService : Service(), Overlay.Callback {
                     }
                 }
             }
-        } catch (e: Exception) {
-            postStatus("❌ خطأ: ${e.message}")
+        } catch (e: Throwable) {
+            postStatus("❌ خطأ: ${e.javaClass.simpleName}: ${e.message}")
         } finally {
             try { record?.stop() } catch (_: Exception) {}
             try { record?.release() } catch (_: Exception) {}
@@ -292,6 +346,7 @@ class TranslateService : Service(), Overlay.Callback {
         try { JSONObject(json).optString(key, "").trim() } catch (_: Exception) { "" }
 
     private fun postStatus(msg: String) {
+        if (msg.startsWith("❌")) Prefs.diag(this, msg)
         main.post {
             curLine = msg
             prevLine = ""
@@ -307,6 +362,10 @@ class TranslateService : Service(), Overlay.Callback {
             val t = translator ?: return@post
             t.translate(clean)
                 .addOnSuccessListener { ar -> showResult(id, ar, isFinal) }
+                .addOnFailureListener { e ->
+                    Prefs.diag(this, "❌ الترجمة فشلت: ${e.message}")
+                    overlay?.setStatus("❌ الترجمة فشلت: ${e.message}")
+                }
         }
     }
 
